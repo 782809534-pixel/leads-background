@@ -30,7 +30,7 @@ QUIET=0
 TARGETS=()
 CLI_REPO=""
 CLI_BRANCH=""
-FILES=(SKILL.md README.md update.sh update.ps1)
+FILES=(SKILL.md README.md update.sh)
 
 info() { if [ "$QUIET" -eq 0 ]; then echo "$@"; fi; }
 
@@ -153,7 +153,7 @@ d = {
     "version": 1,
     "source": {"repo": "DennisTOS/leads-background", "branch": "main"},
     "files": {f: {"mode": "sync", "baseline": ""}
-              for f in ("SKILL.md", "README.md", "update.sh", "update.ps1")},
+              for f in ("SKILL.md", "README.md", "update.sh")},
 }
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cfg) or ".", prefix=".update-config.")
 with os.fdopen(fd, "w", encoding="utf-8") as out:

@@ -17,14 +17,10 @@
     "update.sh": {
       "mode": "protect",
       "baseline": "f9d85e5df67e10b903fa63d2a60d20bbc5a16ed7"
-    },
-    "update.ps1": {
-      "mode": "protect",
-      "baseline": "0c305785e91627770b52daf5c7160f556cb88c37"
     }
   },
   "runtime": {
     "lastLocalEdit": "2026-12-02",
-    "note": "SKILL.md/README.md/update.sh/update.ps1 均为本地定制版；上游原版 SHA 见 baseline，未被推送到上游。"
+    "note": "SKILL.md/README.md/update.sh 均为本地定制版；上游原版 SHA 见 baseline，未被推送到上游。Windows 专用 update.ps1 已移除（无 Windows 环境，仅维护 bash 版）。"
   }
 }

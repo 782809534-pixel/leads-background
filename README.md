@@ -32,12 +32,8 @@
 ```bash
 bash update.sh
 ```
-**Windows**（在 skill 文件夹内用 PowerShell 执行）：
-```powershell
-powershell -ExecutionPolicy Bypass -File update.ps1
-```
 
-常用参数（两端一致）：`-q` 静默；`--dir <路径>` / `-dir <路径>` 指定目录；`workbuddy|codex|claude|cursor` 只更新某个 Agent；`--repo owner/name` 与 `--branch main` 改用其他上游（自建 fork 时用），也可用环境变量 `LEADS_BACKGROUND_REPO`、`LEADS_BACKGROUND_BRANCH`。
+常用参数：`-q` 静默；`--dir <路径>` / `-dir <路径>` 指定目录；`workbuddy|codex|claude|cursor` 只更新某个 Agent；`--repo owner/name` 与 `--branch main` 改用其他上游（自建 fork 时用），也可用环境变量 `LEADS_BACKGROUND_REPO`、`LEADS_BACKGROUND_BRANCH`。
 
 ### 覆盖规则（由 `update-config.json` 控制）
 每个文件记录一个 `baseline`（本地副本所基于的上游 git blob SHA）与 `mode`：
@@ -48,7 +44,7 @@ powershell -ExecutionPolicy Bypass -File update.ps1
 | 上游出现新版本 | 下载为 `<file>.new`，**不覆盖本地**，待人工比对 | 备份为 `<file>.bak` 后替换 |
 | 本地文件缺失 | 直接安装 | 直接安装 |
 
-- 当前安装包的四个文件均为本地定制版，策略为 `protect`；`update.sh` / `update.ps1` **强制自我保护**，运行中的脚本不会把自己覆盖掉。
+- 当前安装包的三个文件均为本地定制版，策略为 `protect`；`update.sh` **强制自我保护**，运行中的脚本不会把自己覆盖掉。
 - 每次下载都会校验内容 SHA 与 API 返回的 `sha` 一致， truncated/代理错误页会被拒绝，本地文件保持原样。
 - 接口异常、下载失败、SHA 不符时：对应文件保留，脚本退出码 `2`；有 `.new` 待审核时退出码 `1`；无变化为 `0`。
 - 想恢复「云端绝对权威、总是覆盖」的旧行为：把对应文件的 `mode` 改成 `sync` 即可。
