@@ -140,7 +140,7 @@ try:
     branch = branch or s.get("branch", "")
 except Exception:
     pass
-print(cli_repo or repo or "DennisTOS/leads-background")
+print(cli_repo or repo or "782809534-pixel/leads-background")
 print(cli_branch or branch or "main")
 PY
 }
@@ -151,7 +151,7 @@ import json, sys, os, tempfile
 cfg = sys.argv[1]
 d = {
     "version": 1,
-    "source": {"repo": "DennisTOS/leads-background", "branch": "main"},
+    "source": {"repo": "782809534-pixel/leads-background", "branch": "main"},
     "files": {f: {"mode": "sync", "baseline": ""}
               for f in ("SKILL.md", "README.md", "update.sh")},
 }
@@ -362,6 +362,17 @@ update_dir() {
         info "  ✅ $f 已是最新 (${new_size} 字节, sha ${meta_sha:0:8})，跳过"
       else
         info "  🔒 $f 检测到本地定制，保留本地版本（上游 sha ${meta_sha:0:8} 未变化）"
+      fi
+      continue
+    fi
+
+    # 上游出现新版本；若远端内容与本地完全一致（例如本地已推送），只刷新基线
+    local_sha=$(blob_sha "$local_path")
+    if [ "$local_sha" = "$meta_sha" ]; then
+      if set_baseline "$cfg" "$f" "$meta_sha"; then
+        info "  ✅ $f 内容与远端一致 (sha ${meta_sha:0:8})，仅刷新基线"
+      else
+        info "  ✅ $f 内容与远端一致 (sha ${meta_sha:0:8})，基线写入失败"
       fi
       continue
     fi
