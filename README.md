@@ -26,22 +26,34 @@
 - ⚠️ **Codex CLI 用户请注意两项**：① 需在技能目录放置 `SKILL.md`（`~/.codex/skills/leads-background/SKILL.md`），必要时用 `codex --enable skills` 开启技能发现；② Codex 默认联网检索为**缓存索引模式**（非实时页面），海关提单 / ESG / LinkedIn 等实时数据建议用 `codex --search` 启动，或在 config.toml 设 `web_search = "live"`；若设为 `"disabled"` 本 Skill 会直接提示无法执行（避免产出空报告）。
 
 ## 🔄 一键更新（获取新版）
->作者推送新版本后，本地副本**不会自动更新**，需手动同步一次。
-仓库里自带更新脚本，运行后会自动从 GitHub 拉取最新 `SKILL.md` 与 `README.md` 覆盖本地。
+>作者推送新版本后，本地副本**不会自动更新**，需手动同步一次。仓库自带更新脚本，通过 **GitHub Contents API** 读取版本信息与文件内容；公开仓库**无需认证**，不依赖 `raw.githubusercontent.com` 或代理镜像，只要能访问 `api.github.com` 即可（本地有 HTTP 代理时会自动探测并使用）。
 
 **macOS / Linux**（在 skill 文件夹内执行）：
 ```bash
 bash update.sh
 ```
-或在文件夹里双击 `update.sh`（需允许终端执行）。
-
 **Windows**（在 skill 文件夹内用 PowerShell 执行）：
 ```powershell
 powershell -ExecutionPolicy Bypass -File update.ps1
 ```
 
-脚本会先比对本地与远端版本：字节数一致时再做**内容比对**，内容一致才自动跳过（不浪费下载），有新版本才覆盖。注意：**云端仓库为唯一权威源**，本地对 skill 的自行改动会在更新时被远端版本覆盖。完成后**重启 WorkBuddy 对话**即可加载新版本。
-若提示「文件异常小」，多为网络受限。脚本已内置 **GitHub Proxy 镜像自动回退**（ghproxy.com / ghproxy.net / mirror.ghproxy.com），主源 `raw.githubusercontent.com` 不可达时会自动切换镜像；若镜像也不可达，请换网络后重试。
+常用参数（两端一致）：`-q` 静默；`--dir <路径>` / `-dir <路径>` 指定目录；`workbuddy|codex|claude|cursor` 只更新某个 Agent；`--repo owner/name` 与 `--branch main` 改用其他上游（自建 fork 时用），也可用环境变量 `LEADS_BACKGROUND_REPO`、`LEADS_BACKGROUND_BRANCH`。
+
+### 覆盖规则（由 `update-config.json` 控制）
+每个文件记录一个 `baseline`（本地副本所基于的上游 git blob SHA）与 `mode`：
+
+| 情形 | `mode: protect` | `mode: sync` |
+|---|---|---|
+| 上游 SHA 未变、本地有改动 | **保留本地定制**，不覆盖 | 按上游覆盖（先存 `.bak`） |
+| 上游出现新版本 | 下载为 `<file>.new`，**不覆盖本地**，待人工比对 | 备份为 `<file>.bak` 后替换 |
+| 本地文件缺失 | 直接安装 | 直接安装 |
+
+- 当前安装包的四个文件均为本地定制版，策略为 `protect`；`update.sh` / `update.ps1` **强制自我保护**，运行中的脚本不会把自己覆盖掉。
+- 每次下载都会校验内容 SHA 与 API 返回的 `sha` 一致， truncated/代理错误页会被拒绝，本地文件保持原样。
+- 接口异常、下载失败、SHA 不符时：对应文件保留，脚本退出码 `2`；有 `.new` 待审核时退出码 `1`；无变化为 `0`。
+- 想恢复「云端绝对权威、总是覆盖」的旧行为：把对应文件的 `mode` 改成 `sync` 即可。
+- 若把上游换到自己的 fork：`--repo <你的账号>/leads-background`，或改 `update-config.json` 的 `source`。
+- 完成后**重启 WorkBuddy 对话**加载新版本；看到 `.new` 文件时，先人工比对再决定是否替换。
 
 ## 🚀 使用示例｜对话输入样例
 >⚠使用前注意：**在当前对话里先说明你的主营产品品类**

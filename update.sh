@@ -1,29 +1,49 @@
 #!/usr/bin/env bash
 # ============================================================
-# leads-background 一键更新脚本（带版本检查 + 静默模式 + 多 Agent 支持）
-# 先比对本地与远端字节数，一致时再做内容比对（防"内容变了但长度恰好相同"误判）；
-# 内容一致才跳过，有差异即覆盖（云端为权威源，本地改动会被远端覆盖）
-# 主源（raw.githubusercontent.com）失败时自动回退多个 GitHub Proxy 镜像
-# 用法:
-#   bash update.sh                    更新所有已安装 Agent 的 skill 目录
-#   bash update.sh -q                 静默模式（仅真更新时才输出）
-#   bash update.sh codex              只更新指定 Agent（workbuddy/codex/claude/cursor）
-#   bash update.sh --dir /自定义路径   更新自定义目录
+# leads-background 一键更新脚本（GitHub API + 本地基线保护版）
+#
+# 数据源：GitHub Contents API（无需认证即可读公开仓库）
+#   - 元数据：GET /repos/<repo>/contents/<file>  -> sha / size / download_url
+#   - 内容：优先 Accept: application/vnd.github.raw，失败回退 download_url
+#   - 下载内容一律校验 git blob SHA 与 API 返回的 sha 一致，防止截断/代理页污染
+#
+# 同步策略（由同目录 update-config.json 控制）：
+#   - baseline = 本地副本所基于的上游 SHA
+#   - 上游 SHA 未变：本地有定制则保留，不覆盖
+#   - 上游 SHA 变化：protect 文件保存为 <file>.new 不覆盖；sync 文件备份 <file>.bak 后替换
+#   - update.sh 始终强制 protect，运行中的脚本不会把自己覆盖掉
+#   - 任何接口异常都保留本地文件并返回退出码 2
+#
+# 用法（与旧版保持一致，另加两个可选参数）:
+#   bash update.sh                       更新所有已安装 Agent 的 skill 目录
+#   bash update.sh -q                    静默模式（仅真更新时才输出）
+#   bash update.sh codex                 只更新指定 Agent（workbuddy/codex/claude/cursor）
+#   bash update.sh --dir /自定义路径      更新自定义目录
+#   bash update.sh --repo owner/name     临时改用其他上游仓库（适合自建 fork）
+#   bash update.sh --branch main         临时改用其他分支
+# 也可用环境变量 LEADS_BACKGROUND_REPO / LEADS_BACKGROUND_BRANCH 覆盖 source。
+# 依赖: curl、python3（macOS 自带 bash 3.2 兼容，未用关联数组）
 # ============================================================
 set -uo pipefail
 
 QUIET=0
 TARGETS=()
+CLI_REPO=""
+CLI_BRANCH=""
+FILES=(SKILL.md README.md update.sh update.ps1)
 
 info() { if [ "$QUIET" -eq 0 ]; then echo "$@"; fi; }
 
-REPO="DennisTOS/leads-background"
-BRANCH="main"
-BASE="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
-API="https://api.github.com/repos/${REPO}/contents"
+if ! command -v curl >/dev/null 2>&1; then
+  echo "❌ 未找到 curl，无法调用 GitHub API" >&2
+  exit 2
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "❌ 未找到 python3，无法解析 GitHub API 返回内容" >&2
+  exit 2
+fi
 
-# 已知 Agent 的 skill 目录（只更新实际存在的；新 Agent 在此加一行即可）
-# 注意：兼容 macOS 自带 bash 3.2，不使用关联数组，用两个平行数组
+# 已知 Agent 的 skill 目录（并行数组，兼容 bash 3.2）
 AGENT_NAMES=(workbuddy codex claude cursor)
 AGENT_DIRS=(
   "$HOME/.workbuddy/skills/leads-background"
@@ -32,7 +52,6 @@ AGENT_DIRS=(
   "$HOME/.cursor/skills/leads-background"
 )
 
-# 按 Agent 名解析目录；找不到返回 1
 resolve_agent_dir() {
   local name="$1" i
   for i in "${!AGENT_NAMES[@]}"; do
@@ -44,7 +63,7 @@ resolve_agent_dir() {
   return 1
 }
 
-# 解析参数：-q/--quiet | --dir <path> | <agent 名>
+# 解析参数
 ARGS=("$@")
 i=0
 while [ "$i" -lt "${#ARGS[@]}" ]; do
@@ -54,6 +73,14 @@ while [ "$i" -lt "${#ARGS[@]}" ]; do
     --dir)
       i=$((i+1))
       if [ "$i" -lt "${#ARGS[@]}" ]; then TARGETS+=("${ARGS[$i]}"); fi
+      ;;
+    --repo)
+      i=$((i+1))
+      if [ "$i" -lt "${#ARGS[@]}" ]; then CLI_REPO="${ARGS[$i]}"; fi
+      ;;
+    --branch)
+      i=$((i+1))
+      if [ "$i" -lt "${#ARGS[@]}" ]; then CLI_BRANCH="${ARGS[$i]}"; fi
       ;;
     *)
       d=$(resolve_agent_dir "$a")
@@ -67,7 +94,6 @@ while [ "$i" -lt "${#ARGS[@]}" ]; do
   i=$((i+1))
 done
 
-# 无参数：自动收集所有已安装 Agent 的目录；一个都没有时回退 workbuddy
 if [ "${#TARGETS[@]}" -eq 0 ]; then
   for i in "${!AGENT_NAMES[@]}"; do
     d="${AGENT_DIRS[$i]}"
@@ -78,10 +104,7 @@ if [ "${#TARGETS[@]}" -eq 0 ]; then
   fi
 fi
 
-# 下载候选源：主源 + 多个 GitHub Proxy 镜像（主源失败时依次回退）
-CANDIDATE_BASES=("$BASE" "https://ghproxy.com/${BASE}" "https://ghproxy.net/${BASE}" "https://mirror.ghproxy.com/${BASE}")
-
-# 自动检测本地代理（中国大陆网络常用）：优先读 git 代理配置，其次探测常见端口
+# 自动检测本地代理（沿用旧版行为）
 detect_proxy() {
   local p=""
   p=$(git config --global --get http.proxy 2>/dev/null)
@@ -94,11 +117,8 @@ detect_proxy() {
   done
   return 1
 }
-
 PROXY=""
-if command -v curl >/dev/null 2>&1; then
-  PROXY=$(detect_proxy) || true
-fi
+PROXY=$(detect_proxy) || true
 CURL_EXTRA=""
 if [ -n "$PROXY" ]; then
   CURL_EXTRA="-x $PROXY"
@@ -106,95 +126,270 @@ if [ -n "$PROXY" ]; then
   info "   已检测到本地代理: $PROXY"
 fi
 
-info "📦 leads-background 更新脚本"
-info "   源仓库: ${REPO} (${BRANCH})"
-info "   目标目录: ${TARGETS[*]}"
-
-# 取远端文件字节大小：优先 raw Content-Length，失败回退 GitHub API
-remote_size() {
-  local f="$1"
-  local sz=""
-  sz=$(curl -fsSL --http1.1 $CURL_EXTRA -I "${BASE}/${f}" 2>/dev/null | tr -d '\r' | awk -F': ' 'tolower($1)=="content-length"{print $2}' | head -1) || true
-  if [ -z "$sz" ]; then
-    sz=$(curl -fsSL --http1.1 $CURL_EXTRA "${API}/${f}" 2>/dev/null | grep -oE '"size": ?[0-9]+' | head -1 | grep -oE '[0-9]+') || true
-  fi
-  echo "$sz"
+# ---------- Python 辅助：读配置 / 写基线 / 算 git blob SHA ----------
+read_source() {
+  python3 - "$1" "$CLI_REPO" "$CLI_BRANCH" <<'PY'
+import json, sys, os
+cfg, cli_repo, cli_branch = sys.argv[1], sys.argv[2], sys.argv[3]
+repo = os.environ.get("LEADS_BACKGROUND_REPO", "")
+branch = os.environ.get("LEADS_BACKGROUND_BRANCH", "")
+try:
+    d = json.load(open(cfg, encoding="utf-8"))
+    s = d.get("source", {}) if isinstance(d, dict) else {}
+    repo = repo or s.get("repo", "")
+    branch = branch or s.get("branch", "")
+except Exception:
+    pass
+print(cli_repo or repo or "DennisTOS/leads-background")
+print(cli_branch or branch or "main")
+PY
 }
 
-FILES=(SKILL.md README.md update.sh update.ps1)
+create_config() {
+  python3 - "$1" <<'PY'
+import json, sys, os, tempfile
+cfg = sys.argv[1]
+d = {
+    "version": 1,
+    "source": {"repo": "DennisTOS/leads-background", "branch": "main"},
+    "files": {f: {"mode": "sync", "baseline": ""}
+              for f in ("SKILL.md", "README.md", "update.sh", "update.ps1")},
+}
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cfg) or ".", prefix=".update-config.")
+with os.fdopen(fd, "w", encoding="utf-8") as out:
+    json.dump(d, out, ensure_ascii=False, indent=2)
+    out.write("\n")
+os.replace(tmp, cfg)
+PY
+}
 
-# 下载文件到指定路径：依次尝试主源+镜像，成功返回 0；无 curl/wget 返回 2；全失败返回 1
-download_file() {
-  local dest="$1" f="$2" cb
-  for cb in "${CANDIDATE_BASES[@]}"; do
-    if command -v curl >/dev/null 2>&1; then
-      if curl -fsSL --http1.1 $CURL_EXTRA -o "$dest" "${cb}/${f}" 2>/dev/null; then return 0; fi
-    elif command -v wget >/dev/null 2>&1; then
-      if wget -q -O "$dest" "${cb}/${f}" 2>/dev/null; then return 0; fi
-    else
-      echo "  ❌ 未找到 curl 或 wget，无法下载" >&2
-      return 2
-    fi
-  done
+read_file_config() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+cfg, name = sys.argv[1], sys.argv[2]
+baseline, mode = "", "sync"
+try:
+    d = json.load(open(cfg, encoding="utf-8"))
+    e = (d.get("files", {}) or {}).get(name, {}) or {}
+    baseline = str(e.get("baseline") or "")
+    mode = str(e.get("mode") or "sync")
+except Exception:
+    pass
+print(baseline)
+print(mode)
+PY
+}
+
+set_baseline() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import json, sys, os, tempfile
+cfg, name, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    d = json.load(open(cfg, encoding="utf-8"))
+except Exception:
+    d = {"version": 1, "source": {}, "files": {}}
+d.setdefault("files", {}).setdefault(name, {})["baseline"] = sha
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cfg) or ".", prefix=".update-config.")
+with os.fdopen(fd, "w", encoding="utf-8") as out:
+    json.dump(d, out, ensure_ascii=False, indent=2)
+    out.write("\n")
+os.replace(tmp, cfg)
+PY
+}
+
+blob_sha() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+try:
+    b = open(sys.argv[1], "rb").read()
+except Exception:
+    sys.exit(1)
+sys.stdout.write(hashlib.sha1(b"blob " + str(len(b)).encode() + b"\0" + b).hexdigest())
+PY
+}
+
+fetch_api() {
+  local url="$1" accept="$2" dest="$3"
+  curl -sSL --http1.1 --connect-timeout 10 --max-time 90 $CURL_EXTRA \
+    -H "Accept: ${accept}" -o "$dest" -w '%{http_code}' "$url"
+}
+
+parse_meta() {
+  python3 - "$1" 2>/dev/null <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+        data = json.load(fh)
+except Exception:
+    data = {}
+for key in ("sha", "size", "download_url", "message"):
+    value = data.get(key)
+    text = "" if value is None else str(value).replace("\n", " ").replace("\r", " ")
+    print("%s=%s" % (key, text))
+PY
+}
+
+api_message() {
+  python3 - "$1" 2>/dev/null <<'PY' || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+        data = json.load(fh)
+    msg = data.get("message")
+    if msg:
+        print(str(msg).replace("\n", " ").replace("\r", " ")[:200])
+except Exception:
+    pass
+PY
+}
+
+# API_BASE / REPO / BRANCH 在 update_dir 内按目录配置刷新
+REPO=""
+BRANCH=""
+API_BASE=""
+
+fetch_content() {
+  local f="$1" dl="$2" dest="$3" code rc
+  LAST_HTTP=""
+  : > "$dest"
+  code=$(fetch_api "${API_BASE}/${f}?ref=${BRANCH}" "application/vnd.github.raw" "$dest"); rc=$?
+  LAST_HTTP="$code"
+  if [ "$rc" -eq 0 ] && [ "$code" = "200" ] && [ -s "$dest" ]; then return 0; fi
+  if [ -n "$dl" ]; then
+    : > "$dest"
+    code=$(fetch_api "$dl" "application/vnd.github.raw" "$dest"); rc=$?
+    LAST_HTTP="$code"
+    if [ "$rc" -eq 0 ] && [ "$code" = "200" ] && [ -s "$dest" ]; then return 0; fi
+  fi
   return 1
 }
 
-# 更新单个目录，返回该目录是否有文件变更（0=无变更 1=有变更 2=致命错误）
 update_dir() {
   local TARGET_DIR="$1"
-  local changed=0
-  mkdir -p "$TARGET_DIR"
+  local cfg="$TARGET_DIR/update-config.json"
+  local changed=0 had_error=0
+  local f local_path old_size meta_tmp remote_tmp code rc
+  local meta_sha meta_size meta_download_url meta_message msg new_size new_sha local_sha baseline mode
+
+  mkdir -p "$TARGET_DIR" || { echo "❌ 无法创建目标目录: $TARGET_DIR" >&2; return 2; }
+  if [ ! -f "$cfg" ]; then
+    create_config "$cfg" || { echo "❌ 无法创建配置文件: $cfg" >&2; return 2; }
+    info "   已生成默认配置: $cfg"
+  fi
+
+  { read -r REPO; read -r BRANCH; } < <(read_source "$cfg")
+  API_BASE="https://api.github.com/repos/${REPO}/contents"
+
+  meta_tmp=$(mktemp 2>/dev/null) || return 2
+  remote_tmp=$(mktemp 2>/dev/null) || { rm -f "$meta_tmp"; return 2; }
+
+  info "   源: ${REPO}@${BRANCH}"
 
   for f in "${FILES[@]}"; do
-    local local_path="$TARGET_DIR/$f"
-    local old_size=0
-    if [ -f "$local_path" ]; then
-      old_size=$(wc -c < "$local_path" | tr -d ' ')
-    fi
+    rm -f "$meta_tmp" "$remote_tmp"
+    : > "$meta_tmp"; : > "$remote_tmp"
+    local_path="$TARGET_DIR/$f"
+    old_size=0
+    if [ -f "$local_path" ]; then old_size=$(wc -c < "$local_path" | tr -d ' '); fi
 
-    local rsize
-    rsize=$(remote_size "$f")
-    if [ -n "$rsize" ] && [ "$old_size" = "$rsize" ] && [ -f "$local_path" ]; then
-      # 字节数一致时仍需校验内容（防"内容变了但长度恰好相同"误判跳过；云端为权威源，本地改动会被远端覆盖）
-      local tmp_f
-      tmp_f=$(mktemp 2>/dev/null) || tmp_f=""
-      if [ -n "$tmp_f" ] && download_file "$tmp_f" "$f" && cmp -s "$tmp_f" "$local_path"; then
-        rm -f "$tmp_f"
-        info "  ✅ $f 已是最新 (${old_size} 字节)，跳过"
-        continue
-      fi
-      if [ -n "$tmp_f" ] && [ -s "$tmp_f" ] && [ "$(wc -c < "$tmp_f" | tr -d ' ')" -ge 100 ]; then
-        mv -f "$tmp_f" "$local_path"
-        echo "  🔄 $f 字节数相同但内容有差异，已按远端更新（云端为权威源）"
-        changed=1
-        continue
-      fi
-      [ -n "$tmp_f" ] && rm -f "$tmp_f"
-      # 内容比对失败（临时文件/下载均不可用），字节数一致视为最新
-      info "  ✅ $f 已是最新 (${old_size} 字节)，跳过"
+    # 1) 元数据
+    code=$(fetch_api "${API_BASE}/${f}?ref=${BRANCH}" "application/vnd.github+json" "$meta_tmp"); rc=$?
+    if [ "$rc" -ne 0 ] || [ "$code" != "200" ]; then
+      msg=$(api_message "$meta_tmp")
+      echo "  ❌ 获取 $f 版本信息失败 (HTTP ${code:-无响应}${msg:+: $msg})，保留本地文件" >&2
+      had_error=1
       continue
     fi
 
-    echo "  ⬇️  更新 $f (本地 ${old_size} → 远端 ${rsize:-未知} 字节)..."
-    download_file "$local_path" "$f"
-    local dl_rc=$?
-    if [ "$dl_rc" -ne 0 ]; then
-      echo "  ❌ 所有源（含 GitHub Proxy 镜像）均下载失败，请检查网络后重试" >&2
-      return 2
+    meta_sha="" meta_size="" meta_download_url="" meta_message=""
+    while IFS='=' read -r key value; do
+      case "$key" in
+        sha) meta_sha="$value" ;;
+        size) meta_size="$value" ;;
+        download_url) meta_download_url="$value" ;;
+        message) meta_message="$value" ;;
+      esac
+    done < <(parse_meta "$meta_tmp")
+
+    case "$meta_size" in
+      ''|*[!0-9]*) meta_size="" ;;
+    esac
+    if [ -z "$meta_sha" ] || [ -z "$meta_size" ] || [ -n "$meta_message" ]; then
+      msg=${meta_message:-"API 返回缺少 sha/size 字段"}
+      echo "  ❌ $f 版本信息解析失败 ($msg)，保留本地文件" >&2
+      had_error=1
+      continue
     fi
 
-    local new_size
-    new_size=$(wc -c < "$local_path" | tr -d ' ')
-    if [ "$new_size" -lt 100 ]; then
-      echo "  ⚠️  下载文件异常小 (${new_size} 字节)，可能网络受限，请检查后重试" >&2
-      return 2
+    # 2) 内容（即便字节数一致也下载校验，防止同长度不同内容）
+    if ! fetch_content "$f" "$meta_download_url" "$remote_tmp"; then
+      echo "  ❌ $f 内容下载失败 (HTTP ${LAST_HTTP:-无响应})，保留本地文件" >&2
+      had_error=1
+      continue
     fi
-    echo "  ✅ $f 已更新 -> ${new_size} 字节"
-    changed=1
+    new_size=$(wc -c < "$remote_tmp" | tr -d ' ')
+    if [ "$new_size" -lt 100 ]; then
+      echo "  ⚠️  $f 远端内容异常小 (${new_size} 字节)，保留本地文件" >&2
+      had_error=1
+      continue
+    fi
+    new_sha=$(blob_sha "$remote_tmp")
+    if [ "$new_sha" != "$meta_sha" ]; then
+      echo "  ❌ $f 内容 SHA 校验失败 (期望 ${meta_sha:0:8}，实际 ${new_sha:0:8})，保留本地文件" >&2
+      had_error=1
+      continue
+    fi
+
+    # 3) 按本地策略决定如何处理
+    { read -r baseline; read -r mode; } < <(read_file_config "$cfg" "$f")
+    if [ "$f" = "update.sh" ]; then mode="protect"; fi   # 运行中的脚本绝不自我覆盖
+
+    if [ ! -f "$local_path" ]; then
+      if mv -f "$remote_tmp" "$local_path"; then
+        set_baseline "$cfg" "$f" "$meta_sha"
+        echo "  ✅ $f 本地缺失，已安装 -> ${new_size} 字节 (sha ${meta_sha:0:8})"
+        changed=1
+      else
+        echo "  ❌ $f 安装失败，保留现状" >&2
+        had_error=1
+      fi
+      continue
+    fi
+
+    if [ "$meta_sha" = "$baseline" ]; then
+      local_sha=$(blob_sha "$local_path")
+      if [ "$local_sha" = "$meta_sha" ]; then
+        info "  ✅ $f 已是最新 (${new_size} 字节, sha ${meta_sha:0:8})，跳过"
+      else
+        info "  🔒 $f 检测到本地定制，保留本地版本（上游 sha ${meta_sha:0:8} 未变化）"
+      fi
+      continue
+    fi
+
+    # 上游出现新版本
+    if [ "$mode" = "protect" ]; then
+      if cp -f "$remote_tmp" "$local_path.new" && set_baseline "$cfg" "$f" "$meta_sha"; then
+        echo "  ⚠️  $f 上游有新版本 (sha ${meta_sha:0:8})，已存为 ${f}.new，未覆盖本地；请人工比对后决定是否替换"
+        changed=1
+      else
+        echo "  ❌ $f 新版本暂存失败，保留本地文件" >&2
+        had_error=1
+      fi
+    else
+      if cp -p "$local_path" "$local_path.bak" && mv -f "$remote_tmp" "$local_path" && set_baseline "$cfg" "$f" "$meta_sha"; then
+        echo "  🔄 $f 已按上游更新 -> ${new_size} 字节 (sha ${meta_sha:0:8})，旧版备份为 ${f}.bak"
+        changed=1
+      else
+        echo "  ❌ $f 替换失败，保留本地文件" >&2
+        had_error=1
+      fi
+    fi
   done
 
+  rm -f "$meta_tmp" "$remote_tmp"
+  if [ "$had_error" -eq 1 ]; then return 2; fi
   if [ "$changed" -eq 1 ]; then
-    echo "📍 $TARGET_DIR 已更新，重启对应 Agent 对话即可加载新版本。"
+    echo "📍 $TARGET_DIR 状态已变化，重启对应 Agent 对话即可加载。"
     return 1
   fi
   info "📍 $TARGET_DIR 全部已是最新。"
@@ -214,4 +409,12 @@ done
 echo ""
 if [ "$OVERALL" -eq 0 ]; then
   info "🎉 全部已是最新，无需更新！"
+else
+  for t in "${TARGETS[@]}"; do
+    for f in "${FILES[@]}"; do
+      if [ -f "$t/$f.new" ]; then
+        echo "📌 待人工审核: $t/$f.new"
+      fi
+    done
+  done
 fi

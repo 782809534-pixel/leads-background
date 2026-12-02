@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "_comment": "本地更新策略。baseline = 本地副本所基于的上游 git blob SHA；mode=protect 表示本地定制文件在上游未变化时保留、上游变化时只生成 .new 不覆盖；mode=sync 表示始终跟随上游并在覆盖前留 .bak。可用环境变量 LEADS_BACKGROUND_REPO / LEADS_BACKGROUND_BRANCH 临时覆盖 source。",
+  "source": {
+    "repo": "DennisTOS/leads-background",
+    "branch": "main"
+  },
+  "files": {
+    "SKILL.md": {
+      "mode": "protect",
+      "baseline": "55da5f1e12774689cdc68dc4c755735f0fe2d17b"
+    },
+    "README.md": {
+      "mode": "protect",
+      "baseline": "5adf1b83ebdb9958ebf412ae87f33f791a0ba9ae"
+    },
+    "update.sh": {
+      "mode": "protect",
+      "baseline": "f9d85e5df67e10b903fa63d2a60d20bbc5a16ed7"
+    },
+    "update.ps1": {
+      "mode": "protect",
+      "baseline": "0c305785e91627770b52daf5c7160f556cb88c37"
+    }
+  },
+  "runtime": {
+    "lastLocalEdit": "2026-12-02",
+    "note": "SKILL.md/README.md/update.sh/update.ps1 均为本地定制版；上游原版 SHA 见 baseline，未被推送到上游。"
+  }
+}

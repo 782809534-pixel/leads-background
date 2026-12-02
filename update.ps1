@@ -1,19 +1,24 @@
-# leads-background update script (Windows / PowerShell) with version check, quiet mode, multi-Agent support
-# Compares local vs remote byte size; when sizes match it also verifies content hashes
-# (guards against same-length-different-content; cloud repo is the authoritative source).
-# Primary source (raw.githubusercontent.com) fails -> auto fallback to GitHub Proxy mirrors.
+# leads-background update script (Windows / PowerShell) - GitHub API + local baseline protection
+# Reads version metadata and file content through the GitHub Contents API (no auth needed for public repos).
+# Downloaded content is verified against the API's git blob SHA before anything is replaced.
+# Local policy lives in update-config.json:
+#   baseline unchanged + local edits -> keep local; baseline changed + protect -> save <file>.new (no overwrite);
+#   baseline changed + sync -> back up <file>.bak then replace. update.ps1 never overwrites itself.
+# API/network failures always keep local files and exit with code 2.
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File update.ps1            update all installed Agents
-#   powershell -ExecutionPolicy Bypass -File update.ps1 -q         quiet mode (output only on real update)
-#   powershell -ExecutionPolicy Bypass -File update.ps1 codex      update only the specified Agent (workbuddy/codex/claude/cursor)
+#   powershell -ExecutionPolicy Bypass -File update.ps1             update all installed Agents
+#   powershell -ExecutionPolicy Bypass -File update.ps1 -q          quiet mode
+#   powershell -ExecutionPolicy Bypass -File update.ps1 codex       update only the specified Agent
 #   powershell -ExecutionPolicy Bypass -File update.ps1 -dir C:\custom\path
+#   powershell -ExecutionPolicy Bypass -File update.ps1 -repo owner/name -branch main
+# Env overrides: LEADS_BACKGROUND_REPO / LEADS_BACKGROUND_BRANCH
+# NOTE: this script was authored to match update.sh; PowerShell was not available in the authoring environment,
+#       so it has not been executed locally. Review the first run output before relying on it.
 $ErrorActionPreference = "Stop"
-$Repo = "DennisTOS/leads-background"
-$Branch = "main"
-$Base = "https://raw.githubusercontent.com/$Repo/$Branch"
-$Api = "https://api.github.com/repos/$Repo/contents"
 
-# Known Agent skill directories (only existing ones are updated; add a line for new Agents)
+$files = @("SKILL.md", "README.md", "update.sh", "update.ps1")
+
+# Known Agent skill directories
 $AgentDirs = @{
     "workbuddy" = "$env:USERPROFILE\.workbuddy\skills\leads-background"
     "codex"     = "$env:USERPROFILE\.codex\skills\leads-background"
@@ -21,13 +26,11 @@ $AgentDirs = @{
     "cursor"    = "$env:USERPROFILE\.cursor\skills\leads-background"
 }
 
-# candidate sources: primary + GitHub Proxy mirrors (fallback in order)
-$CandidateBases = @($Base, "https://ghproxy.com/$Base", "https://ghproxy.net/$Base", "https://mirror.ghproxy.com/$Base")
-
 $Quiet = $false
 $Targets = @()
+$CliRepo = ""
+$CliBranch = ""
 
-# Parse args: -q/--quiet | -dir <path> | <agent name>
 $i = 0
 while ($i -lt $args.Count) {
     $a = $args[$i]
@@ -36,6 +39,12 @@ while ($i -lt $args.Count) {
     } elseif ($a -eq "-dir" -or $a -eq "--dir") {
         $i++
         if ($i -lt $args.Count) { $Targets += $args[$i] }
+    } elseif ($a -eq "-repo" -or $a -eq "--repo") {
+        $i++
+        if ($i -lt $args.Count) { $CliRepo = $args[$i] }
+    } elseif ($a -eq "-branch" -or $a -eq "--branch") {
+        $i++
+        if ($i -lt $args.Count) { $CliBranch = $args[$i] }
     } elseif ($AgentDirs.ContainsKey($a)) {
         $Targets += $AgentDirs[$a]
     } else {
@@ -44,7 +53,6 @@ while ($i -lt $args.Count) {
     $i++
 }
 
-# No args: collect all installed Agent directories; fall back to workbuddy if none exists
 if ($Targets.Count -eq 0) {
     foreach ($name in $AgentDirs.Keys) {
         if (Test-Path $AgentDirs[$name]) { $Targets += $AgentDirs[$name] }
@@ -54,95 +62,162 @@ if ($Targets.Count -eq 0) {
 
 function Info($m) { if (-not $Quiet) { Write-Host $m } }
 
-Write-Host "leads-background update script"
-Write-Host "  repo: $Repo ($Branch)"
-Write-Host "  targets: $($Targets -join '; ')"
-
-function RemoteSize($f) {
-    try {
-        $r = Invoke-WebRequest -Uri "$Base/$f" -Method Head -UseBasicParsing -ErrorAction SilentlyContinue
-        $cl = $r.Headers["Content-Length"]
-        if ($cl) { return $cl }
-    } catch {}
-    try {
-        $j = Invoke-RestMethod -Uri "$Api/$f" -UseBasicParsing -ErrorAction SilentlyContinue
-        if ($j.size) { return $j.size }
-    } catch {}
-    return $null
+function GitBlobSha([string]$path) {
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    $prefix = [System.Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
+    $all = New-Object byte[] ($prefix.Length + $bytes.Length)
+    [Array]::Copy($prefix, 0, $all, 0, $prefix.Length)
+    [Array]::Copy($bytes, 0, $all, $prefix.Length, $bytes.Length)
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    $hash = $sha.ComputeHash($all)
+    $sha.Dispose()
+    return ([BitConverter]::ToString($hash) -replace "-", "").ToLowerInvariant()
 }
 
-$files = @("SKILL.md", "README.md", "update.sh", "update.ps1")
-$overallChanged = $false
+function NewDefaultConfig([string]$cfg) {
+    $filesObj = @{}
+    foreach ($f in $files) { $filesObj[$f] = @{ mode = "sync"; baseline = "" } }
+    $obj = @{
+        version = 1
+        source  = @{ repo = "DennisTOS/leads-background"; branch = "main" }
+        files   = $filesObj
+    }
+    ($obj | ConvertTo-Json -Depth 8) | Set-Content -Path $cfg -Encoding UTF8
+}
+
+function SaveBaseline([string]$cfg, [string]$name, [string]$sha) {
+    $d = Get-Content -Raw -Path $cfg | ConvertFrom-Json
+    if (-not $d.files) { $d | Add-Member -NotePropertyName files -NotePropertyValue @{} }
+    if (-not $d.files.PSObject.Properties[$name]) {
+        $d.files | Add-Member -NotePropertyName $name -NotePropertyValue (@{ mode = "sync"; baseline = "" })
+    }
+    $d.files.$name.baseline = $sha
+    ($d | ConvertTo-Json -Depth 8) | Set-Content -Path $cfg -Encoding UTF8
+}
+
+function GetMeta([string]$api, [string]$f, [string]$branch) {
+    try {
+        return Invoke-RestMethod -Uri "$api/$f`?ref=$branch" -Headers @{ Accept = "application/vnd.github+json" } -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
+    } catch {
+        $code = ""
+        if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+        throw "meta HTTP $code $($_.Exception.Message)"
+    }
+}
+
+function DownloadRaw([string]$api, [string]$f, [string]$branch, [string]$url, [string]$dest) {
+    $targets = @()
+    if ($url) { $targets += $url }
+    $targets += "$api/$f`?ref=$branch"
+    foreach ($u in $targets) {
+        try {
+            Invoke-WebRequest -Uri $u -Headers @{ Accept = "application/vnd.github.raw" } -OutFile $dest -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
+            if ((Get-Item $dest).Length -ge 100) { return }
+        } catch { }
+    }
+    throw "content download failed"
+}
+
+Write-Host "leads-background update script (GitHub API)"
+$hadGlobalError = $false
+$changedGlobal = $false
 
 foreach ($target in $Targets) {
     Write-Host ""
     Write-Host "==> $target"
     $changed = $false
-    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    $hadError = $false
+    try {
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        $cfg = Join-Path $target "update-config.json"
+        if (-not (Test-Path $cfg)) { NewDefaultConfig $cfg; Info "  created default config: $cfg" }
 
-    foreach ($f in $files) {
-        $localPath = Join-Path $target $f
-        $oldSize = 0
-        if (Test-Path $localPath) { $oldSize = (Get-Item $localPath).Length }
-        $rsize = RemoteSize $f
-        if ($rsize -and ($oldSize -eq [int]$rsize) -and (Test-Path $localPath)) {
-            # Sizes match: verify content hashes too (same length may still differ; cloud is authoritative)
-            $tmpFile = [System.IO.Path]::GetTempFileName()
-            $tmpOk = $false
-            foreach ($cb in $CandidateBases) {
-                try {
-                    Invoke-WebRequest -Uri "$cb/$f" -OutFile $tmpFile -UseBasicParsing -ErrorAction Stop
-                    $tmpOk = $true
-                    break
-                } catch {}
-            }
-            if ($tmpOk -and ((Get-Item $tmpFile).Length -ge 100)) {
-                if ((Get-FileHash $tmpFile).Hash -eq (Get-FileHash $localPath).Hash) {
-                    Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
-                    Info "  OK: $f already up to date ($oldSize bytes), skipped"
+        $d = Get-Content -Raw -Path $cfg | ConvertFrom-Json
+        $envRepo = $env:LEADS_BACKGROUND_REPO
+        $envBranch = $env:LEADS_BACKGROUND_BRANCH
+        $repo = $CliRepo
+        if (-not $repo) { $repo = $envRepo }
+        if (-not $repo) { $repo = $d.source.repo }
+        if (-not $repo) { $repo = "DennisTOS/leads-background" }
+        $branch = $CliBranch
+        if (-not $branch) { $branch = $envBranch }
+        if (-not $branch) { $branch = $d.source.branch }
+        if (-not $branch) { $branch = "main" }
+        $api = "https://api.github.com/repos/$repo/contents"
+        Info "  source: $repo@$branch"
+
+        foreach ($f in $files) {
+            $localPath = Join-Path $target $f
+            $tmp = [System.IO.Path]::GetTempFileName()
+            try {
+                $meta = GetMeta $api $f $branch
+                if (-not $meta.sha -or -not ($meta.size -is [int] -or $meta.size -is [long])) {
+                    throw "API missing sha/size"
+                }
+                DownloadRaw $api $f $branch $meta.download_url $tmp
+                $newSha = GitBlobSha $tmp
+                if ($newSha -ne $meta.sha) { throw "content SHA mismatch (expected $($meta.sha.Substring(0,8)))" }
+
+                $entry = $d.files.PSObject.Properties[$f]
+                $baseline = ""
+                $mode = "sync"
+                if ($entry) {
+                    if ($entry.Value.baseline) { $baseline = [string]$entry.Value.baseline }
+                    if ($entry.Value.mode) { $mode = [string]$entry.Value.mode }
+                }
+                if ($f -eq "update.ps1") { $mode = "protect" }
+
+                if (-not (Test-Path $localPath)) {
+                    Move-Item -Force $tmp $localPath
+                    SaveBaseline $cfg $f $meta.sha
+                    Write-Host "  OK: $f installed ($($meta.size) bytes)"
+                    $changed = $true
                     continue
                 }
-                Move-Item -Force $tmpFile $localPath
-                Write-Host "  SYNC: $f same byte size but content differs, updated from remote (cloud is authoritative)"
-                $changed = $true
-                continue
+
+                if ($meta.sha -eq $baseline) {
+                    $localSha = GitBlobSha $localPath
+                    if ($localSha -eq $meta.sha) {
+                        Info "  OK: $f already up to date"
+                    } else {
+                        Info "  LOCK: $f local edits preserved (upstream unchanged)"
+                    }
+                    continue
+                }
+
+                if ($mode -eq "protect") {
+                    Copy-Item -Force $tmp "$localPath.new"
+                    SaveBaseline $cfg $f $meta.sha
+                    Write-Host "  PENDING: $f upstream changed; saved as $f.new (local file kept)" -ForegroundColor Yellow
+                    $changed = $true
+                } else {
+                    Copy-Item -Force $localPath "$localPath.bak"
+                    Move-Item -Force $tmp $localPath
+                    SaveBaseline $cfg $f $meta.sha
+                    Write-Host "  SYNC: $f updated from upstream (backup: $f.bak)"
+                    $changed = $true
+                }
+            } catch {
+                Write-Host "  ERROR: $f - $($_.Exception.Message); local file kept" -ForegroundColor Red
+                $hadError = $true
+            } finally {
+                Remove-Item $tmp -Force -ErrorAction SilentlyContinue
             }
-            Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
-            # Content check unavailable (download failed): treat same size as up to date
-            Info "  OK: $f already up to date ($oldSize bytes), skipped"
-            continue
         }
-        Write-Host "  Downloading $f (local $oldSize -> remote $rsize)..."
-        $dlOk = $false
-        foreach ($cb in $CandidateBases) {
-            try {
-                Invoke-WebRequest -Uri "$cb/$f" -OutFile $localPath -UseBasicParsing -ErrorAction Stop
-                $dlOk = $true
-                break
-            } catch {}
-        }
-        if (-not $dlOk) {
-            Write-Host "  ERROR: all sources (incl. GitHub Proxy mirrors) failed to download $f" -ForegroundColor Red
-            exit 1
-        }
-        $newSize = (Get-Item $localPath).Length
-        if ($newSize -lt 100) {
-            Write-Host "  WARNING: downloaded file too small ($newSize bytes), network may be restricted" -ForegroundColor Yellow
-            exit 1
-        }
-        Write-Host "  OK: $f updated -> $newSize bytes"
-        $changed = $true
+    } catch {
+        Write-Host "  ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        $hadError = $true
     }
 
+    if ($hadError) { $hadGlobalError = $true }
     if ($changed) {
-        Write-Host "  $target updated. Restart the corresponding Agent conversation to load the new version."
-        $overallChanged = $true
+        Write-Host "  $target changed. Restart the corresponding Agent conversation to load the new version."
+        $changedGlobal = $true
     } else {
         Info "  $target all up to date."
     }
 }
 
 Write-Host ""
-if (-not $overallChanged) {
-    Info "All targets are up to date, nothing to do."
-}
+if (-not $changedGlobal) { Info "All targets are up to date, nothing to do." }
+if ($hadGlobalError) { exit 2 }

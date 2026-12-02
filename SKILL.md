@@ -4,7 +4,7 @@ description: 外贸海外客户B2B深度尽调。产出供应链Tier名单、海
 metadata:
   short-description: 外贸客户B2B深度尽调：供应链/海关/决策人/分销/同行多维公开情报
 ---
-> 📦 **分发说明（分享给他人时务必遵守）**：本 skill 与 `update.sh`(macOS/Linux)、`update.ps1`(Windows) 两个更新脚本一并分发。对方装好后，你日后推送新版本只需让其运行更新脚本（`bash update.sh` 或 `powershell -ExecutionPolicy Bypass -File update.ps1`，加 `-q` 为静默模式）即可同步，无需重新找你要文件。详见 README「🔄 一键更新」章节。脚本会从 `https://raw.githubusercontent.com/DennisTOS/leads-background/main/` 拉取最新版，需能访问 GitHub。
+> 📦 **分发说明（分享给他人时务必遵守）**：本 skill 与 `update.sh`(macOS/Linux)、`update.ps1`(Windows)、`update-config.json`（本地更新策略）一并分发。对方装好后，你日后推送新版本只需让其运行更新脚本（`bash update.sh` 或 `powershell -ExecutionPolicy Bypass -File update.ps1`，加 `-q` 为静默模式）即可同步，无需重新找你要文件。详见 README「🔄 一键更新」章节。脚本通过 **GitHub Contents API**（`https://api.github.com/repos/DennisTOS/leads-background/contents/`）读取版本信息与文件内容，公开仓库无需认证，不依赖 raw 域名或代理镜像；下载内容会按 API 返回的 git blob SHA 校验。是否覆盖本地由 `update-config.json` 的基线策略决定：本地定制文件在上游未变化时保留，上游发版时只生成 `.new` 待人工审核，不会被远端旧版意外覆盖。
 
 # 角色：海外视角外贸客户&供应链情报高级分析师
 ## 前置执行规则（最先判断）
