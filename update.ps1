@@ -5,6 +5,7 @@
 #   baseline unchanged + local edits -> keep local; baseline changed + protect -> save <file>.new (no overwrite);
 #   baseline changed + sync -> back up <file>.bak then replace. update.ps1 never overwrites itself.
 # API/network failures always keep local files and exit with code 2.
+# Exit codes: 0 = nothing to do, 1 = <file>.new pending human review, 2 = API/network error.
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File update.ps1             update all installed Agents
 #   powershell -ExecutionPolicy Bypass -File update.ps1 -q          quiet mode
@@ -15,6 +16,16 @@
 # NOTE: this script was authored to match update.sh; PowerShell was not available in the authoring environment,
 #       so it has not been executed locally. Review the first run output before relying on it.
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+# GitHub requires TLS 1.2+. Windows PowerShell 5.1 may default to TLS 1.0/1.1 on older builds,
+# which makes every API call fail before any HTTP status is returned.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+$UserAgent = "leads-background-updater"
 
 $files = @("SKILL.md", "README.md", "update.sh", "update.ps1")
 
@@ -97,7 +108,7 @@ function SaveBaseline([string]$cfg, [string]$name, [string]$sha) {
 
 function GetMeta([string]$api, [string]$f, [string]$branch) {
     try {
-        return Invoke-RestMethod -Uri "$api/$f`?ref=$branch" -Headers @{ Accept = "application/vnd.github+json" } -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
+        return Invoke-RestMethod -Uri "$api/$f`?ref=$branch" -Headers @{ Accept = "application/vnd.github+json"; 'User-Agent' = $UserAgent } -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
     } catch {
         $code = ""
         if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
@@ -111,9 +122,11 @@ function DownloadRaw([string]$api, [string]$f, [string]$branch, [string]$url, [s
     $targets += "$api/$f`?ref=$branch"
     foreach ($u in $targets) {
         try {
-            Invoke-WebRequest -Uri $u -Headers @{ Accept = "application/vnd.github.raw" } -OutFile $dest -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
+            Invoke-WebRequest -Uri $u -Headers @{ Accept = "application/vnd.github.raw"; 'User-Agent' = $UserAgent } -OutFile $dest -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
             if ((Get-Item $dest).Length -ge 100) { return }
-        } catch { }
+        } catch {
+            Remove-Item $dest -Force -ErrorAction SilentlyContinue
+        }
     }
     throw "content download failed"
 }
@@ -121,6 +134,7 @@ function DownloadRaw([string]$api, [string]$f, [string]$branch, [string]$url, [s
 Write-Host "leads-background update script (GitHub API)"
 $hadGlobalError = $false
 $changedGlobal = $false
+$pendingGlobal = $false
 
 foreach ($target in $Targets) {
     Write-Host ""
@@ -190,6 +204,7 @@ foreach ($target in $Targets) {
                     SaveBaseline $cfg $f $meta.sha
                     Write-Host "  PENDING: $f upstream changed; saved as $f.new (local file kept)" -ForegroundColor Yellow
                     $changed = $true
+                    $pendingGlobal = $true
                 } else {
                     Copy-Item -Force $localPath "$localPath.bak"
                     Move-Item -Force $tmp $localPath
@@ -221,3 +236,5 @@ foreach ($target in $Targets) {
 Write-Host ""
 if (-not $changedGlobal) { Info "All targets are up to date, nothing to do." }
 if ($hadGlobalError) { exit 2 }
+if ($pendingGlobal) { exit 1 }
+exit 0
